@@ -1,0 +1,171 @@
+import streamlit as st
+import pandas as pd
+import numpy as np
+import time
+import threading
+import requests
+from ai_paper_trader import PaperTrader, get_klines, lstm_predict, SEQ_LEN, FEATURES, scaler, model
+from exchange_api import OurbitTestnetClient  # Hypothetical testnet client
+import plotly.graph_objs as go
+
+st.set_page_config(page_title="AI Mobile Trading Bot", layout="wide")
+
+# ===== Settings =====
+API_KEY = "YOUR_DEMO_API_KEY"
+API_SECRET = "YOUR_DEMO_API_SECRET"
+TRADING_SYMBOL = "BTCUSDT"
+LEVERAGE = 30
+MIN_TRADE_USD = 10
+TRADE_COOLDOWN = 300
+REFRESH_INTERVAL = 30
+PNL_ALERT_THRESHOLD = 50
+
+TELEGRAM_BOT_TOKEN = "YOUR_TELEGRAM_BOT_TOKEN"
+TELEGRAM_CHAT_ID = "YOUR_CHAT_ID"
+
+LOG_FILE = "auto_trades.csv"
+
+trader = PaperTrader()
+client = OurbitTestnetClient(api_key=API_KEY, api_secret=API_SECRET)
+last_trade_time = 0
+
+# ===== Telegram Function =====
+def send_telegram(message):
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    requests.post(url, data={"chat_id": TELEGRAM_CHAT_ID, "text": message})
+
+# ===== Prediction Function =====
+def predict_next(df):
+    df = df.copy()
+    df['return'] = df['close'].pct_change()
+    df['ma_fast'] = df['close'].rolling(10).mean()
+    df['ma_slow'] = df['close'].rolling(30).mean()
+    df['rsi'] = df['close'].diff().clip(lower=0).ewm(span=14).mean() / df['close'].diff().clip(upper=0).ewm(span=14).mean()
+    df['macd'], df['signal'] = df['close'].ewm(span=12).mean() - df['close'].ewm(span=26).mean(), df['close'].ewm(span=9).mean()
+    df = df.dropna()
+    if len(df) < SEQ_LEN:
+        return None
+    X = df[FEATURES].tail(SEQ_LEN).values
+    X_scaled = scaler.transform(X)
+    X_scaled = np.expand_dims(X_scaled, axis=0)
+    pred = model.predict(X_scaled)[0][0]
+    return pred
+
+# ===== Auto-Trading Thread =====
+def auto_trade():
+    global last_trade_time
+    while True:
+        try:
+            df = get_klines()
+            price = df['close'].iloc[-1]
+            signal_prob = predict_next(df)
+            signal = "BUY" if signal_prob and signal_prob > 0.5 else "SELL" if signal_prob else None
+
+            trader.update_trade(price)
+            now = time.time()
+
+            if signal and (now - last_trade_time > TRADE_COOLDOWN) and not trader.position:
+                usd_balance = trader.balance
+                trade_amount = min(usd_balance, MIN_TRADE_USD)
+                qty = trade_amount / price
+
+                if signal == "BUY":
+                    client.place_order(symbol=TRADING_SYMBOL, side="BUY", qty=qty, leverage=LEVERAGE)
+                    trader.enter_trade("BUY", price, qty)
+                else:
+                    client.place_order(symbol=TRADING_SYMBOL, side="SELL", qty=qty, leverage=LEVERAGE)
+                    trader.enter_trade("SELL", price, qty)
+
+                last_trade_time = now
+                trade_log = pd.DataFrame([{
+                    "timestamp": pd.Timestamp.now(),
+                    "side": signal,
+                    "price": price,
+                    "qty": qty,
+                    "balance": trader.balance
+                }])
+                try:
+                    trade_log.to_csv(LOG_FILE, mode='a', header=False, index=False)
+                except:
+                    trade_log.to_csv(LOG_FILE, index=False)
+
+                send_telegram(f"Trade executed: {signal} {qty:.4f} BTC at ${price:.2f}, Leverage: {LEVERAGE}x")
+
+            if trader.position:
+                side = trader.position['side']
+                entry = trader.position['entry']
+                qty = trader.position['qty']
+                current_price = price
+                unrealized_pnl = (current_price - entry) * qty * LEVERAGE if side=="BUY" else (entry - current_price) * qty * LEVERAGE
+                if abs(unrealized_pnl) >= PNL_ALERT_THRESHOLD:
+                    send_telegram(f"PnL Alert: {side} position is {'up' if unrealized_pnl>0 else 'down'} ${unrealized_pnl:.2f}")
+
+            time.sleep(REFRESH_INTERVAL)
+        except Exception as e:
+            print(f"Auto-trader error: {e}")
+            time.sleep(60)
+
+threading.Thread(target=auto_trade, daemon=True).start()
+
+# ===== Dashboard =====
+while True:
+    try:
+        df_price = get_klines()
+        try:
+            df_trades = pd.read_csv(LOG_FILE)
+        except FileNotFoundError:
+            df_trades = pd.DataFrame(columns=["timestamp","side","price","qty","balance"])
+
+        st.subheader("💰 Current Balance")
+        st.metric("Balance (USD)", f"{trader.balance:.2f}")
+
+        st.subheader("📊 Current Position")
+        if trader.position:
+            side = trader.position['side']
+            entry = trader.position['entry']
+            qty = trader.position['qty']
+            current_price = df_price['close'].iloc[-1]
+            unrealized_pnl = (current_price - entry) * qty * LEVERAGE if side=="BUY" else (entry - current_price) * qty * LEVERAGE
+            st.write(trader.position)
+            st.metric("Unrealized PnL", f"{unrealized_pnl:.2f}")
+        else:
+            st.write("No open position")
+
+        st.subheader("📈 Equity Curve")
+        if not df_trades.empty:
+            st.line_chart(df_trades['balance'])
+
+        st.subheader("📝 Recent Trades")
+        st.dataframe(df_trades.tail(10))
+
+        st.subheader("🤖 Next Signal Prediction")
+        pred = predict_next(df_price)
+        if pred is not None:
+            st.write(f"Predicted Signal: {'BUY' if pred>0.5 else 'SELL'} | Probability: {pred:.2f}")
+        else:
+            st.write("Not enough data for prediction")
+
+        st.subheader("📉 BTC/USDT Candlestick Chart")
+        fig = go.Figure(data=[go.Candlestick(
+            x=df_price['timestamp'],
+            open=df_price['open'],
+            high=df_price['high'],
+            low=df_price['low'],
+            close=df_price['close']
+        )])
+        for _, trade in df_trades.iterrows():
+            color = 'green' if trade['side']=='BUY' else 'red'
+            fig.add_trace(go.Scatter(
+                x=[trade['timestamp']],
+                y=[trade['price']],
+                mode='markers',
+                marker=dict(color=color, size=10),
+                name=f"{trade['side']} Entry"
+            ))
+        fig.update_layout(xaxis_rangeslider_visible=False)
+        st.plotly_chart(fig, use_container_width=True)
+
+        time.sleep(REFRESH_INTERVAL)
+    except Exception as e:
+        print(f"Dashboard loop error: {e}")
+        time.sleep(10)
